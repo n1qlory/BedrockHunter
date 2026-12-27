@@ -8,7 +8,7 @@ if (-not [Environment]::Is64BitProcess) { throw 'Run this in 64-bit PowerShell.'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 Add-Type -Namespace N1 -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr window, int attribute, ref int value, int size);'
-$terms = 'bubbly', 'bubblyclient', 'bubbly.client', 'bubbly client', 'citron', 'citronlite', 'citron lite', 'citron-lite'
+$terms = 'bubbly', 'bubblyclient', 'bubbly.client', 'bubbly client', 'citron', 'citronlite', 'citron lite', 'citron-lite', 'nitr0', 'nitro client'
 $pattern = ($terms | ForEach-Object { [regex]::Escape($_) }) -join '|'
 
 Add-Type -TypeDefinition @'
@@ -182,6 +182,24 @@ function Read-PrefetchInfo([byte[]]$data) {
 }
 # <<< prefetch
 
+# >>> nitro
+# Content checks for the Nitro v2.5.9 build: a GIF ID inside the file, or its PE build timestamp
+function Test-Nitro([string]$path) {
+    $file = New-Object IO.FileInfo $path
+    if (-not $file.Exists -or $file.Length -lt 1MB -or $file.Length -gt 60MB) { return $false }
+    $b = [IO.File]::ReadAllBytes($path)
+    if ($b[0] -ne 77 -or $b[1] -ne 90) { return $false }
+    $at = [BitConverter]::ToInt32($b, 60) + 8
+    if ($at -gt 0 -and $at -lt $b.Length - 4 -and [BitConverter]::ToUInt32($b, $at) -eq 1490072900) { return $true }
+    [Text.Encoding]::GetEncoding(28591).GetString($b).Contains('c210031420524c5200bb643ff409652a519f6e67')
+}
+function Get-ClientNames([string]$text) {
+    if ($text -match 'bubbly') { 'Bubbly' }
+    if ($text -match 'citron') { 'Citron' }
+    if ($text -match 'nitr0|nitro client') { 'Nitro' }
+}
+# <<< nitro
+
 function New-Color($r, $g, $b) { [Drawing.Color]::FromArgb($r, $g, $b) }
 function New-Font($px, $style = 'Regular') { New-Object Drawing.Font 'Segoe UI', $px, ([Drawing.FontStyle]$style), ([Drawing.GraphicsUnit]::Pixel) }
 $white = [Drawing.Color]::White
@@ -348,7 +366,7 @@ $scan.Add_Click({
     $status.Text = '    Scanning... the window may freeze for a bit.'
     [Windows.Forms.Application]::DoEvents()
     $script:data = @{ BAM = @(); Prefetch = @(); Files = @() }
-    $problems = @(); $paths = @{}; $leafs = @{}; $seen = @{ Bubbly = 0; Citron = 0 }
+    $problems = @(); $paths = @{}; $leafs = @{}; $seen = @{ Bubbly = 0; Citron = 0; Nitro = 0 }; $nitro = @{}; $unchecked = 0
     try {
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
         $script:boot = $boot
@@ -361,7 +379,7 @@ $scan.Add_Click({
             foreach ($p in $procs) {
                 foreach ($s in [JarScan]::Process($p.Id, $pattern)) {
                     if ($s -like "*$ownName*") { continue }
-                    $client = @('Bubbly', 'Citron' | Where-Object { $s -match $_ })
+                    $client = @(Get-ClientNames $s)
                     foreach ($c in $client) { $seen[$c]++ }
                     foreach ($path in Get-PathsFromText $s) {
                         $paths[$path] = (@($paths[$path] -split ', ') + $client | Where-Object { $_ } | Sort-Object -Unique) -join ', '
@@ -377,6 +395,30 @@ $scan.Add_Click({
             }
         }
 
+        foreach ($dir in Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue) {
+            foreach ($sub in 'Downloads', 'Desktop', 'AppData\Local\Temp') {
+                Get-ChildItem -LiteralPath (Join-Path $dir.FullName $sub) -Recurse -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -ge 1MB -and $_.Length -le 60MB } | ForEach-Object {
+                        try {
+                            if (Test-Nitro $_.FullName) {
+                                $nitro[$_.FullName] = $true
+                                $paths[$_.FullName] = 'Nitro'
+                                if ($_.Name.Length) { $leafs[$_.Name.Substring(0, [Math]::Min(29, $_.Name.Length))] = $true }
+                            }
+                        } catch { $unchecked++ }
+                    }
+            }
+        }
+
+        # client data folders stay on disk after a reboot, unlike Explorer memory
+        foreach ($dir in Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue) {
+            foreach ($client in 'Bubbly', 'Citron') {
+                Get-ChildItem -LiteralPath (Join-Path $dir.FullName "AppData\Local\$client") -Recurse -File -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+                    ForEach-Object { $paths[$_.FullName] = $client }
+            }
+        }
+
         $script:data.Files = @(foreach ($path in $paths.Keys | Sort-Object) {
             $disk = Test-OnDisk $path
             $hash = ''
@@ -386,10 +428,16 @@ $scan.Add_Click({
 
         try {
             $script:data.BAM = @(foreach ($e in Get-BamEntries | Sort-Object LastRun -Descending) {
-                $linked = $e.Path -match $pattern -or $paths.ContainsKey($e.Path)
+                $isNitro = $nitro.ContainsKey($e.Path)
+                if (-not $isNitro) { try { $isNitro = Test-Nitro $e.Path } catch { $unchecked++ } }
+                if ($isNitro) {
+                    $leaf = Split-Path $e.Path -Leaf
+                    $leafs[$leaf.Substring(0, [Math]::Min(29, $leaf.Length))] = $true
+                }
+                $linked = $isNitro -or $e.Path -match $pattern -or $paths.ContainsKey($e.Path)
                 $isBoot = $e.LastRun -ge $boot
                 $mark = 'no'; if ($isBoot) { $mark = 'YES' }
-                $client = @(@($paths[$e.Path] -split ', ') + @('Bubbly', 'Citron' | Where-Object { $e.Path -match $_ }) | Where-Object { $_ } | Sort-Object -Unique) -join ', '
+                $client = @(@($paths[$e.Path] -split ', ') + @(Get-ClientNames $e.Path) + @(if ($isNitro) { 'Nitro' }) | Where-Object { $_ } | Sort-Object -Unique) -join ', '
                 [pscustomobject]@{ Linked = $linked; Boot = $isBoot; Cells = @((Split-Path $e.Path -Leaf), $client, $e.LastRun.ToString('yyyy-MM-dd HH:mm:ss'), $mark, (Test-OnDisk $e.Path), $e.Path) }
             })
         } catch { $problems += "BAM: $($_.Exception.Message)" }
@@ -416,8 +464,9 @@ $scan.Add_Click({
         } catch { $problems += "Prefetch: $($_.Exception.Message)" }
 
         $status.Text = "    Scan done. Boot time $($boot.ToString('yyyy-MM-dd HH:mm:ss')). Highlighted = linked and run since boot."
-        $status.Text += "  Explorer matches: Bubbly $($seen.Bubbly), Citron $($seen.Citron)."
-        if ($problems) { $status.Text = "    INCOMPLETE: $($problems -join '; ')  |  Bubbly $($seen.Bubbly), Citron $($seen.Citron)" }
+        if ($unchecked) { $problems += "$unchecked file(s) not checked for Nitro" }
+        $status.Text += "  Explorer matches: Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro)."
+        if ($problems) { $status.Text = "    INCOMPLETE: $($problems -join '; ')  |  Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro)" }
     } catch {
         $status.Text = "    SCAN FAILED: $($_.Exception.Message)"
     } finally {
