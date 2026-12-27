@@ -1,4 +1,3 @@
-# BedrockHunter as a PowerShell script: the same C# code as the .exe, compiled when it starts
 $ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host 'Run this in PowerShell as administrator.' -ForegroundColor Red; return
