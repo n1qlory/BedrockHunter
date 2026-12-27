@@ -225,19 +225,39 @@ function Get-ClientNames([string]$text) {
 # <<< nitro
 
 function New-Color($r, $g, $b) { [Drawing.Color]::FromArgb($r, $g, $b) }
-function New-Font($px, $style = 'Regular') { New-Object Drawing.Font 'Segoe UI', $px, ([Drawing.FontStyle]$style), ([Drawing.GraphicsUnit]::Pixel) }
+Add-Type -Namespace N1 -Name Gdi -MemberDefinition '[DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int AddFontResourceEx(string file, uint flags, System.IntPtr reserved);'
+$fonts = New-Object Drawing.Text.PrivateFontCollection
+foreach ($face in 'Regular', 'SemiBold') {
+    try {
+        $file = Join-Path $env:TEMP "Poppins-$face.ttf"
+        if (-not (Test-Path $file)) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-$face.ttf" -OutFile $file -UseBasicParsing -TimeoutSec 10
+        }
+        $fonts.AddFontFile($file)
+        [void][N1.Gdi]::AddFontResourceEx($file, 0x10, [IntPtr]::Zero)
+    } catch { }
+}
+function New-Font($px, $style = 'Regular') {
+    $family = 'Segoe UI'; $want = 'Poppins'; $draw = [Drawing.FontStyle]$style
+    if ($style -eq 'Bold') { $want = 'Poppins SemiBold' }
+    $own = $fonts.Families | Where-Object Name -eq $want | Select-Object -First 1
+    if ($own) { $family = $own; $draw = [Drawing.FontStyle]::Regular }
+    New-Object Drawing.Font $family, $px, $draw, ([Drawing.GraphicsUnit]::Pixel)
+}
 $white = [Drawing.Color]::White
-$deep = New-Color 59 24 120; $purple = New-Color 124 58 237; $lilac = New-Color 237 231 255
-$pale = New-Color 249 247 255; $ink = New-Color 40 30 62; $grey = New-Color 122 112 145
+$bg = New-Color 24 24 27; $panel = New-Color 33 33 38; $line = New-Color 48 48 55; $text = New-Color 228 228 232
+$purple = New-Color 168 85 247; $soft = New-Color 196 167 255; $glow = New-Color 52 36 78; $grey = New-Color 140 140 150
+$green = New-Color 74 222 128; $red = New-Color 248 113 113; $amber = New-Color 251 191 36
 
 $script:data = @{ BAM = @(); Prefetch = @(); Files = @() }
 $script:view = 'BAM'
 # no file path when run from a link: fall back to the tool name
 $ownName = if ($PSCommandPath) { [IO.Path]::GetFileNameWithoutExtension($PSCommandPath) } else { 'BedrockHunter' }
 $columns = @{
-    BAM      = 'Program', 'Client', 'Last run', 'This boot', 'On disk', 'Path'
+    BAM      = 'Program', 'Client', 'Last run', 'This boot', 'File', 'Signature', 'Path'
     Prefetch = 'Program', 'Last run', 'Ago', 'This boot', 'Run count', 'Link', 'Prefetch file'
-    Files    = 'File', 'Client', 'On disk', 'Path', 'SHA256'
+    Files    = 'Name', 'Client', 'File', 'Signature', 'Path', 'SHA256'
 }
 
 function New-FlatButton($label, $w, $back, $fore) {
@@ -248,7 +268,24 @@ function New-FlatButton($label, $w, $back, $fore) {
     $shape.AddArc($w - 19, 19, 18, 18, 0, 90); $shape.AddArc(0, 19, 18, 18, 90, 90)
     $shape.CloseFigure()
     $b.Region = New-Object Drawing.Region $shape
+    Add-Hover $b
     $b
+}
+function New-Grid {
+    $g = New-Object Windows.Forms.DataGridView -Property @{ Dock = 'Fill'; ReadOnly = $true; AllowUserToAddRows = $false; AllowUserToResizeRows = $false; RowHeadersVisible = $false; AutoSizeColumnsMode = 'Fill'; SelectionMode = 'FullRowSelect'; BackgroundColor = $bg; BorderStyle = 'None'; CellBorderStyle = 'SingleHorizontal'; ColumnHeadersBorderStyle = 'Single'; GridColor = $line; EnableHeadersVisualStyles = $false; ColumnHeadersHeightSizeMode = 'DisableResizing'; ColumnHeadersHeight = 34; ClipboardCopyMode = 'EnableAlwaysIncludeHeaderText' }
+    $g.RowTemplate.Height = 32
+    $g.DefaultCellStyle.Padding = '6,0,6,0'
+    $g.ColumnHeadersDefaultCellStyle.Padding = '6,0,6,0'
+    $g.DefaultCellStyle.BackColor = $bg
+    $g.DefaultCellStyle.ForeColor = $text
+    $g.DefaultCellStyle.SelectionBackColor = New-Color 88 50 140
+    $g.DefaultCellStyle.SelectionForeColor = $white
+    $g.ColumnHeadersDefaultCellStyle.BackColor = $panel
+    $g.ColumnHeadersDefaultCellStyle.SelectionBackColor = $panel
+    $g.ColumnHeadersDefaultCellStyle.ForeColor = $soft
+    $g.ColumnHeadersDefaultCellStyle.Font = New-Font 13 'Bold'
+    $g.RowTemplate.Height = 36
+    $g
 }
 function New-AppIcon {
     # Uses your own icon.png placed next to the script, otherwise draws a magnifier
@@ -280,6 +317,30 @@ function New-AppIcon {
     $bitmap.Dispose()
     $icon
 }
+$script:icons = @{}; $script:signs = @{}
+function Get-FileIcon([string]$path) {
+    if (-not $script:icons.ContainsKey($path)) {
+        $image = [Drawing.SystemIcons]::Application.ToBitmap()
+        try { if (Test-Path -LiteralPath $path -PathType Leaf) { $image = [Drawing.Icon]::ExtractAssociatedIcon($path).ToBitmap() } } catch { }
+        $script:icons[$path] = $image
+    }
+    $script:icons[$path]
+}
+function Get-Sign([string]$path) {
+    if ($path -notmatch '\.(exe|dll)$' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { return '-' }
+    if (-not $script:signs.ContainsKey($path)) {
+        $state = 'Unknown'
+        try {
+            $status = [string](Get-AuthenticodeSignature -LiteralPath $path).Status
+            if ($status -eq 'Valid') { $state = 'Signed' } elseif ($status -eq 'NotSigned') { $state = 'Unsigned' } else { $state = 'Invalid' }
+        } catch { }
+        $script:signs[$path] = $state
+    }
+    $script:signs[$path]
+}
+function Get-Found([string]$path) {
+    switch (Test-OnDisk $path) { 'YES' { 'Found' } 'NO' { 'Not found' } default { 'Unknown' } }
+}
 function Get-Ago([DateTime]$time) {
     $span = [DateTime]::Now - $time
     if ($span.TotalMinutes -lt 60) { return '{0} min ago' -f [int][Math]::Floor($span.TotalMinutes) }
@@ -296,32 +357,181 @@ function Show-History($item) {
         $number++
         $entry = New-Object Windows.Forms.ListViewItem ([string]$number)
         $mark = 'no'
-        if ($run -ge $script:boot) { $mark = 'YES'; $entry.BackColor = $lilac }
+        if ($run -ge $script:boot) { $mark = 'YES'; $entry.BackColor = $glow }
         [void]$entry.SubItems.AddRange([string[]]@($run.ToString('dddd, dd MMM yyyy'), $run.ToString('HH:mm:ss'), (Get-Ago $run), $mark))
         [void]$runList.Items.Add($entry)
     }
 }
+# >>> recover
+# carve BAM values out of a raw registry hive, including ones no longer in the live key
+function Find-BamRecords([byte[]]$b, [bool]$isHive) {
+    $t = [Text.Encoding]::GetEncoding(28591).GetString($b)
+    $i = $t.IndexOf('\Device\', [StringComparison]::Ordinal)
+    while ($i -ge 0) {
+        $v = $i - 20
+        if ($v -ge 0 -and $t[$v] -eq 'v' -and $t[$v + 1] -eq 'k') {
+            $len = [BitConverter]::ToUInt16($b, $v + 2)
+            if ($len -ge 8 -and $len -le 520 -and $i + $len -le $b.Length) {
+                $time = $null
+                $data = 4096 + [long][BitConverter]::ToUInt32($b, $v + 8) + 4
+                if ($isHive -and [BitConverter]::ToUInt32($b, $v + 4) -eq 24 -and $data + 8 -le $b.Length) {
+                    $ticks = [BitConverter]::ToInt64($b, [int]$data)
+                    if ($ticks -gt 130000000000000000 -and $ticks -lt 160000000000000000) { $time = [DateTime]::FromFileTime($ticks) }
+                }
+                [pscustomobject]@{ Name = $t.Substring($i, $len); Time = $time }
+            }
+        }
+        $i = $t.IndexOf('\Device\', $i + 8, [StringComparison]::Ordinal)
+    }
+}
+# <<< recover
+function Get-DeletedBam {
+    $map = Get-DeviceMap
+    $live = @{}
+    foreach ($e in Get-BamEntries) { $live[$e.Path] = $true }
+    $temp = Join-Path $env:TEMP "bh_$PID"
+    [void](New-Item -ItemType Directory -Force $temp)
+    $found = @{}; $copied = 0
+    try {
+        foreach ($name in 'SYSTEM', 'SYSTEM.LOG1', 'SYSTEM.LOG2') {
+            $copy = Join-Path $temp $name
+            # a shadow copy keeps the raw bytes of removed values ('reg save' would drop them)
+            & "$env:SystemRoot\System32\esentutl.exe" /y /vss "$env:SystemRoot\System32\config\$name" /d $copy | Out-Null
+            if (-not (Test-Path $copy)) { continue }
+            $copied++
+            foreach ($r in Find-BamRecords ([IO.File]::ReadAllBytes($copy)) ($name -eq 'SYSTEM')) {
+                $path = Convert-DevicePath $r.Name $map
+                if ($live.ContainsKey($path)) { continue }
+                if (-not $found.ContainsKey($path) -or $r.Time) { $found[$path] = $r.Time }
+            }
+        }
+    } finally { Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $copied) { throw 'Could not copy the SYSTEM hive (esentutl /vss failed).' }
+    foreach ($p in $found.Keys) { [pscustomobject]@{ Path = $p; Time = $found[$p] } }
+}
+
+# animation: one timer drives hover fades and switches
+$script:anim = @{}; $script:rest = @{}
+$timer = New-Object Windows.Forms.Timer -Property @{ Interval = 15 }
+$timer.Add_Tick({
+    foreach ($key in @($script:anim.Keys)) {
+        $a = $script:anim[$key]
+        $a.At = [Math]::Min(1.0, $a.At + 0.14)
+        & $a.Step $a
+        if ($a.At -ge 1) { $script:anim.Remove($key) }
+    }
+    if (-not $script:anim.Count) { $timer.Stop() }
+})
+function Start-Anim($key, $data) { $data.At = 0.0; $script:anim[$key] = $data; $timer.Start() }
+function Mix($a, $b, $t) { New-Color ([int]($a.R + ($b.R - $a.R) * $t)) ([int]($a.G + ($b.G - $a.G) * $t)) ([int]($a.B + ($b.B - $a.B) * $t)) }
+function Add-Hover($button) {
+    $button.FlatAppearance.MouseOverBackColor = [Drawing.Color]::Empty
+    $button.Add_MouseEnter({ param($s, $ev)
+        # Tag holds the tab name, so keep the resting colour somewhere else
+        if (-not $script:rest.ContainsKey($s)) { $script:rest[$s] = $s.BackColor }
+        Start-Anim $s.GetHashCode() @{ C = $s; From = $s.BackColor; To = (Mix $script:rest[$s] ([Drawing.Color]::White) 0.18); Step = { param($a) $a.C.BackColor = Mix $a.From $a.To $a.At } }
+    })
+    $button.Add_MouseLeave({ param($s, $ev)
+        $base = $script:rest[$s]; $script:rest.Remove($s)
+        if ($s.Tag) { $base = $panel; if ($s.Tag -eq $script:view) { $base = $purple } }
+        Start-Anim $s.GetHashCode() @{ C = $s; From = $s.BackColor; To = $base; Step = { param($a) $a.C.BackColor = Mix $a.From $a.To $a.At } }
+    })
+}
+function New-Switch($label, $on) {
+    $c = New-Object Windows.Forms.CheckBox -Property @{ Text = $label; AutoSize = $false; Size = '180,28'; Checked = $on; Margin = '18,0,0,0'; Cursor = 'Hand' }
+    $c.Tag = [double]([int]$on)
+    $c.Add_Paint({ param($s, $ev)
+        $g = $ev.Graphics; $g.Clear($bg); $g.SmoothingMode = 'AntiAlias'
+        $pill = New-Object Drawing.Drawing2D.GraphicsPath
+        $pill.AddArc(1, 5, 18, 18, 90, 180); $pill.AddArc(23, 5, 18, 18, 270, 180); $pill.CloseFigure()
+        $fill = New-Object Drawing.SolidBrush (Mix $line $purple $s.Tag)
+        $knob = New-Object Drawing.SolidBrush $white
+        $g.FillPath($fill, $pill)
+        $g.FillEllipse($knob, [single](3 + 22 * $s.Tag), 7, 14, 14)
+        [Windows.Forms.TextRenderer]::DrawText($g, $s.Text, $s.Font, (New-Object Drawing.Point 48, 4), $text)
+        $fill.Dispose(); $knob.Dispose(); $pill.Dispose()
+    })
+    $c.Add_CheckedChanged({ param($s, $ev)
+        Start-Anim $s.GetHashCode() @{ C = $s; From = [double]$s.Tag; To = [double]([int]$s.Checked); Step = { param($a) $a.C.Tag = $a.From + ($a.To - $a.From) * $a.At; $a.C.Invalidate() } }
+    })
+    $c
+}
+function Show-Fade($window) {
+    $window.Opacity = 0
+    $window.Add_Shown({ param($s, $ev) Start-Anim $s.GetHashCode() @{ C = $s; Step = { param($a) $a.C.Opacity = $a.At } } })
+}
+function New-Dialog($heading, $w, $h) {
+    $d = New-Object Windows.Forms.Form -Property @{ Text = $heading; ClientSize = "$w,$h"; StartPosition = 'CenterParent'; BackColor = $bg; ForeColor = $text; Font = (New-Font 13); ShowInTaskbar = $false; MinimizeBox = $false; Icon = $form.Icon }
+    $top = New-Object Windows.Forms.Label -Property @{ Dock = 'Top'; Height = 60; Text = "   $heading"; ForeColor = $purple; Font = (New-Font 22 'Bold'); TextAlign = 'MiddleLeft' }
+    $d.Controls.Add($top)
+    $d.Add_Shown({ param($s, $ev) Set-DarkTitle $s })
+    Show-Fade $d
+    $d
+}
+function Set-DarkTitle($window) {
+    $caption = 0x1B1818; $captionText = 0xF755A8
+    [void][N1.Dwm]::DwmSetWindowAttribute($window.Handle, 35, [ref]$caption, 4)
+    [void][N1.Dwm]::DwmSetWindowAttribute($window.Handle, 36, [ref]$captionText, 4)
+}
+function Show-BamInfo {
+    $bam = @($script:data.BAM)
+    $d = New-Dialog 'BAM info' 560 450
+    $cards = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Top'; Height = 100; Padding = '20,4,0,0' }
+    foreach ($c in @(@('Entries', $bam.Count), @('Since boot', @($bam | Where-Object { $_.Boot }).Count), @('Not found', @($bam | Where-Object { $_.Cells -contains 'Not found' }).Count))) {
+        $cards.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = "$($c[1])`n$($c[0])"; Size = '164,84'; BackColor = $panel; ForeColor = $soft; Font = (New-Font 18 'Bold'); TextAlign = 'MiddleCenter'; Margin = '0,0,12,0' }))
+    }
+    $note = New-Object Windows.Forms.Label -Property @{ Dock = 'Fill'; Padding = '22,14,22,0'; Text = "BAM records when a program last ran.`n`n$([char]0x2022) Only the last run is kept, for roughly a week.`n`n$([char]0x2022) Windows removes old entries and missing files by itself.`n`n$([char]0x2022) USB and network programs may be absent.`n`n$([char]0x2022) Not found means moved, renamed or deleted.`n`n$([char]0x2022) Unsigned does not mean cheat." }
+    $d.Controls.AddRange(@($cards, $note)); $note.BringToFront()
+    [void]$d.ShowDialog($form); $d.Dispose()
+}
+function Show-DeletedBam {
+    $status.Text = '    Recovering deleted BAM entries, this can take a minute...'; $status.Refresh()
+    try { $rows = @(Get-DeletedBam | Sort-Object Time -Descending) }
+    catch { $status.Text = "    Deleted BAM failed: $($_.Exception.Message)"; return }
+    $status.Text = "    Deleted BAM: $($rows.Count) recovered."
+    $d = New-Dialog "Deleted BAM  ($($rows.Count))" 900 520
+    $g = New-Grid
+    foreach ($c in @(@('Last run', 45), @('File', 25), @('Path', 160))) {
+        $n = $g.Columns.Add($c[0], $c[0]); $g.Columns[$n].FillWeight = $c[1]
+    }
+    foreach ($r in $rows) {
+        $when = 'unknown'; if ($r.Time) { $when = $r.Time.ToString('yyyy-MM-dd HH:mm:ss') }
+        $n = $g.Rows.Add([object[]]@($when, (Get-Found $r.Path), $r.Path))
+        if (@(Get-ClientNames $r.Path)) { $g.Rows[$n].DefaultCellStyle.BackColor = $glow }
+    }
+    $note = New-Object Windows.Forms.Label -Property @{ Dock = 'Bottom'; Height = 34; BackColor = $panel; ForeColor = $grey; TextAlign = 'MiddleLeft'; Text = '   Removed from BAM, often by Windows itself. No result does not clear anyone.' }
+    $d.Controls.AddRange(@($g, $note)); $g.BringToFront()
+    [void]$d.ShowDialog($form); $d.Dispose()
+}
 function Show-Rows {
     $grid.Rows.Clear(); $grid.Columns.Clear()
+    $withIcon = $script:view -ne 'Prefetch'
     foreach ($c in $columns[$script:view]) {
         $type = [string]
         if ($c -eq 'Run count') { $type = [int] }
         $col = New-Object Windows.Forms.DataGridViewTextBoxColumn -Property @{ Name = $c; HeaderText = $c; ValueType = $type; FillWeight = 100 }
         if ($c -in 'Path', 'SHA256') { $col.FillWeight = 230 }
-        if ($c -in 'This boot', 'On disk', 'Run count') { $col.FillWeight = 55 }
+        if ($c -in 'This boot', 'File', 'Signature', 'Run count') { $col.FillWeight = 60 }
         if ($c -eq 'Ago') { $col.SortMode = 'NotSortable' }
         [void]$grid.Columns.Add($col)
     }
+    if ($withIcon) { $grid.Columns[0].DefaultCellStyle.Padding = '36,0,0,0' }
     $query = $search.Text.Trim()
     foreach ($item in $script:data[$script:view]) {
         if ($linkedOnly.Checked -and -not $item.Linked) { continue }
+        if ($bootOnly.Checked -and -not $item.Boot -and $script:view -ne 'Files') { continue }
+        if ($unsignedOnly.Checked -and $withIcon -and $item.Cells -notcontains 'Unsigned') { continue }
         if ($query -and ($item.Cells -join ' ').IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         $row = $grid.Rows.Add([object[]]$item.Cells)
         $grid.Rows[$row].Tag = $item
-        if ($item.Linked -and $item.Boot) {
-            $grid.Rows[$row].DefaultCellStyle.BackColor = $lilac
-            $grid.Rows[$row].DefaultCellStyle.ForeColor = $deep
-            $grid.Rows[$row].DefaultCellStyle.Font = New-Font 13 'Bold'
+        if ($item.Linked -and $item.Boot) { $grid.Rows[$row].DefaultCellStyle.BackColor = $glow }
+        foreach ($cell in $grid.Rows[$row].Cells) {
+            switch ([string]$cell.Value) {
+                'Signed' { $cell.Style.ForeColor = $green }
+                'Unsigned' { $cell.Style.ForeColor = $red }
+                'Invalid' { $cell.Style.ForeColor = $red }
+                'Not found' { $cell.Style.ForeColor = $amber }
+            }
         }
     }
     $grid.ClearSelection()
@@ -330,66 +540,64 @@ function Show-Rows {
     foreach ($key in $tabButtons.Keys) {
         $b = $tabButtons[$key]
         $b.Text = "$key  ($($script:data[$key].Count))"
-        if ($key -eq $script:view) { $b.BackColor = $purple; $b.ForeColor = $white } else { $b.BackColor = $lilac; $b.ForeColor = $deep }
+        if ($key -eq $script:view) { $b.BackColor = $purple; $b.ForeColor = $white } else { $b.BackColor = $panel; $b.ForeColor = $soft }
     }
 }
 
-$form = New-Object Windows.Forms.Form -Property @{ Text = 'BedrockHunter'; ClientSize = '1180,700'; MinimumSize = '900,500'; StartPosition = 'CenterScreen'; BackColor = $white; ForeColor = $ink; Font = (New-Font 13) }
+$form = New-Object Windows.Forms.Form -Property @{ Text = 'BedrockHunter'; ClientSize = '1180,700'; MinimumSize = '900,500'; StartPosition = 'CenterScreen'; BackColor = $bg; ForeColor = $text; Font = (New-Font 13) }
 
-$header = New-Object Windows.Forms.Panel -Property @{ Dock = 'Top'; Height = 84; BackColor = $deep }
-$header.Add_Paint({
-    param($s, $ev)
-    if ($s.Width -lt 1) { return }
-    $gradient = New-Object Drawing.Drawing2D.LinearGradientBrush $s.ClientRectangle, $deep, $purple, ([Drawing.Drawing2D.LinearGradientMode]::Horizontal)
-    $ev.Graphics.FillRectangle($gradient, $s.ClientRectangle)
-    $gradient.Dispose()
-})
-$header.Add_Resize({ param($s, $ev) $s.Invalidate() })
-$title = New-Object Windows.Forms.Label -Property @{ BackColor = [Drawing.Color]::Transparent; Text = 'BedrockHunter'; Location = '24,12'; AutoSize = $true; ForeColor = $white; Font = (New-Font 28 'Bold') }
-$credit = New-Object Windows.Forms.Label -Property @{ BackColor = [Drawing.Color]::Transparent; Text = "Made by n1qlory $([char]0x2665)"; Location = '28,52'; AutoSize = $true; ForeColor = $lilac }
-$scan = New-FlatButton 'SCAN' 140 $white $deep
+$header = New-Object Windows.Forms.Panel -Property @{ Dock = 'Top'; Height = 84; BackColor = $bg }
+$title = New-Object Windows.Forms.Label -Property @{ BackColor = [Drawing.Color]::Transparent; Text = 'BedrockHunter'; Location = '24,12'; AutoSize = $true; ForeColor = $purple; Font = (New-Font 28 'Bold') }
+$credit = New-Object Windows.Forms.Label -Property @{ BackColor = [Drawing.Color]::Transparent; Text = "Made by n1qlory $([char]0x2665)"; Location = '28,54'; AutoSize = $true; ForeColor = $soft; Font = (New-Object Drawing.Font 'Segoe UI', 15, ([Drawing.FontStyle]::Regular), ([Drawing.GraphicsUnit]::Pixel)) }
+$scan = New-FlatButton 'SCAN' 140 $purple $white
 $scan.Location = '1016,23'; $scan.Anchor = 'Top, Right'
 $header.Size = '1180,84'
 $header.Controls.AddRange(@($title, $credit, $scan))
 
-$navBar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Top'; Height = 62; Padding = '24,12,0,0'; BackColor = $white }
+$navBar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Top'; Height = 62; Padding = '24,12,0,0'; BackColor = $bg }
 $tabButtons = [ordered]@{}
 foreach ($key in 'BAM', 'Prefetch', 'Files') {
-    $b = New-FlatButton $key 160 $lilac $deep
+    $b = New-FlatButton $key 160 $panel $soft
     $b.Tag = $key
     $b.Add_Click({ param($s, $ev) $script:view = $s.Tag; Show-Rows })
     $tabButtons[$key] = $b
     $navBar.Controls.Add($b)
 }
 
-$filterBar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Top'; Height = 46; Padding = '24,8,0,0'; BackColor = $white }
+$filterBar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Top'; Height = 46; Padding = '24,8,0,0'; BackColor = $bg }
 $searchLabel = New-Object Windows.Forms.Label -Property @{ Text = 'Search'; AutoSize = $true; ForeColor = $grey; Margin = '0,4,8,0' }
-$search = New-Object Windows.Forms.TextBox -Property @{ Width = 320; BorderStyle = 'FixedSingle'; BackColor = $pale; ForeColor = $ink }
-$linkedOnly = New-Object Windows.Forms.CheckBox -Property @{ Text = 'Client-linked only'; AutoSize = $true; Checked = $true; ForeColor = $deep; Margin = '20,3,0,0' }
-$filterBar.Controls.AddRange(@($searchLabel, $search, $linkedOnly))
+$search = New-Object Windows.Forms.TextBox -Property @{ Width = 320; BorderStyle = 'FixedSingle'; BackColor = $panel; ForeColor = $text }
+$linkedOnly = New-Switch 'Client-linked only' $true
+$bootOnly = New-Switch 'This boot only' $false
+$unsignedOnly = New-Switch 'Unsigned only' $false
+$filterBar.Controls.AddRange(@($searchLabel, $search, $linkedOnly, $bootOnly, $unsignedOnly))
+$bootOnly.Add_CheckedChanged({ Show-Rows })
+$unsignedOnly.Add_CheckedChanged({ Show-Rows })
+$deletedButton = New-FlatButton 'Deleted BAM' 150 $panel $amber
+$deletedButton.Margin = '60,0,10,0'
+$deletedButton.Add_Click({ Show-DeletedBam })
+$infoButton = New-FlatButton 'BAM info' 120 $panel $soft
+$infoButton.Add_Click({ Show-BamInfo })
+$navBar.Controls.AddRange(@($deletedButton, $infoButton))
 $search.Add_TextChanged({ Show-Rows })
 $linkedOnly.Add_CheckedChanged({ Show-Rows })
 
-$grid = New-Object Windows.Forms.DataGridView -Property @{ Dock = 'Fill'; ReadOnly = $true; AllowUserToAddRows = $false; AllowUserToResizeRows = $false; RowHeadersVisible = $false; AutoSizeColumnsMode = 'Fill'; SelectionMode = 'FullRowSelect'; BackgroundColor = $white; BorderStyle = 'None'; CellBorderStyle = 'SingleHorizontal'; ColumnHeadersBorderStyle = 'None'; GridColor = $lilac; EnableHeadersVisualStyles = $false; ColumnHeadersHeightSizeMode = 'DisableResizing'; ColumnHeadersHeight = 36; ClipboardCopyMode = 'EnableAlwaysIncludeHeaderText' }
-$grid.RowTemplate.Height = 36
-$grid.DefaultCellStyle.Padding = '8,0,8,0'
-$grid.ColumnHeadersDefaultCellStyle.Padding = '8,0,8,0'
-$grid.DefaultCellStyle.BackColor = $white
-$grid.DefaultCellStyle.SelectionBackColor = $purple
-$grid.DefaultCellStyle.SelectionForeColor = $white
-$grid.AlternatingRowsDefaultCellStyle.BackColor = $pale
-$grid.ColumnHeadersDefaultCellStyle.BackColor = $purple
-$grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = $purple
-$grid.ColumnHeadersDefaultCellStyle.ForeColor = $white
-$grid.ColumnHeadersDefaultCellStyle.Font = New-Font 13 'Bold'
-
-$status = New-Object Windows.Forms.Label -Property @{ Dock = 'Bottom'; Height = 34; BackColor = $lilac; ForeColor = $deep; TextAlign = 'MiddleLeft'; Text = '    Ready. Press SCAN.' }
+$grid = New-Grid
+$grid.Add_CellPainting({ param($sender, $ev)
+    if ($script:view -eq 'Prefetch' -or $ev.RowIndex -lt 0 -or $ev.ColumnIndex -ne 0) { return }
+    $ev.Paint($ev.CellBounds, [Windows.Forms.DataGridViewPaintParts]::All)
+    $item = $sender.Rows[$ev.RowIndex].Tag
+    if ($item) { $ev.Graphics.DrawImage((Get-FileIcon $item.Path), $ev.CellBounds.X + 12, $ev.CellBounds.Y + 8, 18, 18) }
+    $ev.Handled = $true
+})
+$status = New-Object Windows.Forms.Label -Property @{ Dock = 'Bottom'; Height = 34; BackColor = $panel; ForeColor = $soft; TextAlign = 'MiddleLeft'; Text = '    Ready. Press SCAN.' }
 
 $scan.Add_Click({
     $scan.Enabled = $false
     $status.Text = '    Scanning... the window may freeze for a bit.'
     [Windows.Forms.Application]::DoEvents()
     $script:data = @{ BAM = @(); Prefetch = @(); Files = @() }
+    $script:icons = @{}; $script:signs = @{}
     $problems = @(); $paths = @{}; $leafs = @{}; $seen = @{ Bubbly = 0; Citron = 0; Nitro = 0; Torio = 0; Horion = 0; Nyx = 0 }; $nitro = @{}; $unchecked = 0
     try {
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -474,7 +682,7 @@ $scan.Add_Click({
             $disk = Test-OnDisk $path
             $hash = ''
             if ($disk -eq 'YES') { try { $hash = (Get-FileHash -LiteralPath $path).Hash } catch { $hash = 'could not hash' } }
-            [pscustomobject]@{ Linked = $true; Boot = $false; Cells = @((Split-Path $path -Leaf), $paths[$path], $disk, $path, $hash) }
+            [pscustomobject]@{ Linked = $true; Boot = $false; Path = $path; Cells = @((Split-Path $path -Leaf), $paths[$path], (Get-Found $path), (Get-Sign $path), $path, $hash) }
         })
 
         try {
@@ -495,7 +703,7 @@ $scan.Add_Click({
                 $isBoot = $e.LastRun -ge $boot
                 $mark = 'no'; if ($isBoot) { $mark = 'YES' }
                 $client = @(@($paths[$e.Path] -split ', ') + @(Get-ClientNames $e.Path) + @($content) + @(if ($deleted) { 'deleted/moved' }) | Where-Object { $_ } | Sort-Object -Unique) -join ', '
-                [pscustomobject]@{ Linked = $linked; Boot = $isBoot; Cells = @((Split-Path $e.Path -Leaf), $client, $e.LastRun.ToString('yyyy-MM-dd HH:mm:ss'), $mark, (Test-OnDisk $e.Path), $e.Path) }
+                [pscustomobject]@{ Linked = $linked; Boot = $isBoot; Cells = @((Split-Path $e.Path -Leaf), $client, $e.LastRun.ToString('yyyy-MM-dd HH:mm:ss'), $mark, (Get-Found $e.Path), (Get-Sign $e.Path), $e.Path); Path = $e.Path }
             })
         } catch { $problems += "BAM: $($_.Exception.Message)" }
 
@@ -522,7 +730,7 @@ $scan.Add_Click({
                     $name = $Matches[1]
                     $which = $builds[$Matches[2]]
                     $leafs[$name.Substring(0, [Math]::Min(29, $name.Length))] = $true
-                    [pscustomobject]@{ Linked = $true; Boot = $false; Cells = @($name, "$which (DPS record)", 'no time in DPS', '?', 'unknown', 'from DPS memory') }
+                    [pscustomobject]@{ Linked = $true; Boot = $false; Path = $name; Cells = @($name, "$which (DPS record)", 'no time in DPS', '?', 'Unknown', '-', 'from DPS memory') }
                 }
             }) + @($script:data.BAM)
         } catch { $problems += "DPS: $($_.Exception.Message)" }
@@ -566,22 +774,18 @@ $scan.Add_Click({
     }
 })
 
-$gridHost = New-Object Windows.Forms.Panel -Property @{ Dock = 'Fill'; Padding = '24,8,24,12'; BackColor = $white }
+$gridHost = New-Object Windows.Forms.Panel -Property @{ Dock = 'Fill'; Padding = '24,8,24,12'; BackColor = $bg }
 $history = New-Object Windows.Forms.Panel -Property @{ Dock = 'Bottom'; Height = 210; Padding = '0,10,0,0'; Visible = $false }
-$historyTitle = New-Object Windows.Forms.Label -Property @{ Dock = 'Top'; Height = 30; BackColor = $purple; ForeColor = $white; Font = (New-Font 13 'Bold'); TextAlign = 'MiddleLeft' }
-$runList = New-Object Windows.Forms.ListView -Property @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; BorderStyle = 'FixedSingle'; BackColor = $white; ForeColor = $ink; HeaderStyle = 'Nonclickable' }
+$historyTitle = New-Object Windows.Forms.Label -Property @{ Dock = 'Top'; Height = 30; BackColor = $panel; ForeColor = $soft; Font = (New-Font 13 'Bold'); TextAlign = 'MiddleLeft' }
+$runList = New-Object Windows.Forms.ListView -Property @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; BorderStyle = 'FixedSingle'; BackColor = $bg; ForeColor = $text; HeaderStyle = 'Nonclickable' }
 foreach ($c in @(@('#', 45), @('Date', 260), @('Time', 110), @('Ago', 170), @('This boot', 90))) { [void]$runList.Columns.Add($c[0], $c[1]) }
 $history.Controls.AddRange(@($runList, $historyTitle))
 $grid.Add_SelectionChanged({ if ($grid.SelectedRows.Count) { Show-History $grid.SelectedRows[0].Tag } })
 $gridHost.Controls.AddRange(@($grid, $history))
 $form.Controls.AddRange(@($gridHost, $status, $filterBar, $navBar, $header))
 $form.Icon = New-AppIcon
-$form.Add_Shown({
-    # Windows 11 title bar colours (0x00BBGGRR); older Windows ignores these
-    $caption = 0x78183B; $captionText = 0xFFFFFF
-    [void][N1.Dwm]::DwmSetWindowAttribute($form.Handle, 35, [ref]$caption, 4)
-    [void][N1.Dwm]::DwmSetWindowAttribute($form.Handle, 36, [ref]$captionText, 4)
-})
+$form.Add_Shown({ Set-DarkTitle $form })
+Show-Fade $form
 Show-Rows
 [void]$form.ShowDialog()
 $form.Dispose()
