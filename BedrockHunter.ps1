@@ -8,8 +8,9 @@ if (-not [Environment]::Is64BitProcess) { throw 'Run this in 64-bit PowerShell.'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 Add-Type -Namespace N1 -Name Dwm -MemberDefinition '[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr window, int attribute, ref int value, int size);'
-$terms = 'bubbly', 'bubblyclient', 'bubbly.client', 'bubbly client', 'citron', 'citronlite', 'citron lite', 'citron-lite', 'nitr0', 'nitro client'
+$terms = 'bubbly', 'bubblyclient', 'bubbly.client', 'bubbly client', 'citron', 'citronlite', 'citron lite', 'citron-lite', 'nitr0', 'nitro client', 'horion'
 $pattern = ($terms | ForEach-Object { [regex]::Escape($_) }) -join '|'
+$pattern += '|(?<![a-z])torio|(?<![a-z])nyx'
 
 Add-Type -TypeDefinition @'
 using System;
@@ -183,20 +184,43 @@ function Read-PrefetchInfo([byte[]]$data) {
 # <<< prefetch
 
 # >>> nitro
-# Content checks for the Nitro v2.5.9 build: a GIF ID inside the file, or its PE build timestamp
-function Test-Nitro([string]$path) {
+# Content checks: identify a client by what is inside the file, so name and icon do not matter
+function Get-FileClient([string]$path) {
     $file = New-Object IO.FileInfo $path
-    if (-not $file.Exists -or $file.Length -lt 1MB -or $file.Length -gt 60MB) { return $false }
+    if (-not $file.Exists -or $file.Length -lt 100KB -or $file.Length -gt 60MB) { return '' }
     $b = [IO.File]::ReadAllBytes($path)
-    if ($b[0] -ne 77 -or $b[1] -ne 90) { return $false }
+    if ($b[0] -ne 77 -or $b[1] -ne 90) { return '' }
+    $stamp = [uint32]0
     $at = [BitConverter]::ToInt32($b, 60) + 8
-    if ($at -gt 0 -and $at -lt $b.Length - 4 -and [BitConverter]::ToUInt32($b, $at) -eq 1490072900) { return $true }
-    [Text.Encoding]::GetEncoding(28591).GetString($b).Contains('c210031420524c5200bb643ff409652a519f6e67')
+    if ($at -gt 0 -and $at -lt $b.Length - 4) { $stamp = [BitConverter]::ToUInt32($b, $at) }
+    $text = [Text.Encoding]::GetEncoding(28591).GetString($b)
+    if ($stamp -eq 1490072900 -or $text.Contains('c210031420524c5200bb643ff409652a519f6e67')) { return 'Nitro' }
+    # launcher and Lite first, then the specific tools, then the general Bubbly markers
+    if ($stamp -eq 1790357677) { return 'Bubbly' }
+    if ($stamp -eq 1798142616 -or $text.Contains('##citronlite')) { return 'Citron' }
+    if ($stamp -eq 1792715801 -or $text.Contains('BubblyClicker.pdb')) { return 'Bubbly Clicker' }
+    if ($stamp -eq 1797262804 -or $text.Contains('CitronMC/CitronSpoofer')) { return 'Citron Spoofer' }
+    if ($stamp -eq 1798330670 -or $text.Contains("Use Citron's Reach & HitBox")) { return 'Paid Citron' }
+    if ($stamp -eq 1797260235 -or $text.Contains('CitronV3Window')) { return 'Citron Clicker' }
+    if ($stamp -eq 1798121174 -or $text.Contains('TorioGhost External') -or $text.Contains('Torio-Client-Updater')) { return 'Torio' }
+    if ($stamp -eq 2551693415 -or $text.Contains('HorionInjector')) { return 'Horion' }
+    if ($file.Name -eq 'Horion.dll') { return 'Horion' }
+    # Nyx is packed: the DLL has its own '.nyx' section, the launcher keeps its name in the version details
+    $header = $text.Substring(0, [Math]::Min(4096, $text.Length))
+    if ($stamp -eq 1797821700 -or $header.Contains(".nyx`0`0`0`0") -or $text.Contains('Please dont reverse me uwu')) { return 'Nyx DLL' }
+    if ($stamp -eq 1796946516 -or $text.Contains(("Nyx Launcher".ToCharArray() -join "`0"))) { return 'Nyx Launcher' }
+    # Asteroid exports Meteor code, and those names stay readable despite the packer
+    if ($stamp -eq 1796768969 -or $text.Contains('@modules@meteor@@')) { return 'Asteroid (Meteor)' }
+    if ($text.Contains('.bubbly_') -or $text.Contains('BUBBLY-LAUNCH-V1')) { return 'Bubbly' }
+    ''
 }
 function Get-ClientNames([string]$text) {
     if ($text -match 'bubbly') { 'Bubbly' }
     if ($text -match 'citron') { 'Citron' }
     if ($text -match 'nitr0|nitro client') { 'Nitro' }
+    if ($text -match '(?<![a-z])torio') { 'Torio' }
+    if ($text -match 'horion') { 'Horion' }
+    if ($text -match '(?<![a-z])nyx') { 'Nyx' }
 }
 # <<< nitro
 
@@ -366,7 +390,7 @@ $scan.Add_Click({
     $status.Text = '    Scanning... the window may freeze for a bit.'
     [Windows.Forms.Application]::DoEvents()
     $script:data = @{ BAM = @(); Prefetch = @(); Files = @() }
-    $problems = @(); $paths = @{}; $leafs = @{}; $seen = @{ Bubbly = 0; Citron = 0; Nitro = 0 }; $nitro = @{}; $unchecked = 0
+    $problems = @(); $paths = @{}; $leafs = @{}; $seen = @{ Bubbly = 0; Citron = 0; Nitro = 0; Torio = 0; Horion = 0; Nyx = 0 }; $nitro = @{}; $unchecked = 0
     try {
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
         $script:boot = $boot
@@ -376,15 +400,27 @@ $scan.Add_Click({
             [Diagnostics.Process]::EnterDebugMode()
             $procs = @(Get-Process explorer -ErrorAction SilentlyContinue)
             if (-not $procs) { throw 'explorer.exe is not running' }
+            $dlls = @{}
             foreach ($p in $procs) {
-                foreach ($s in [JarScan]::Process($p.Id, $pattern)) {
+                foreach ($s in [JarScan]::Process($p.Id, "$pattern|\.dll")) {
                     if ($s -like "*$ownName*") { continue }
+                    # remember every DLL path, so a renamed one can be checked by its contents
+                    foreach ($path in Get-PathsFromText $s) {
+                        if ($path -match '\.dll$' -and -not $path.StartsWith("$env:SystemRoot\", [StringComparison]::OrdinalIgnoreCase)) { $dlls[$path] = $true }
+                    }
+                    if ($s -notmatch $pattern) { continue }
                     $client = @(Get-ClientNames $s)
                     foreach ($c in $client) { $seen[$c]++ }
                     foreach ($path in Get-PathsFromText $s) {
                         $paths[$path] = (@($paths[$path] -split ', ') + $client | Where-Object { $_ } | Sort-Object -Unique) -join ', '
                     }
                 }
+            }
+            foreach ($dll in $dlls.Keys) {
+                try {
+                    $found = Get-FileClient $dll
+                    if ($found) { $paths[$dll] = "$found (path in Explorer)" }
+                } catch { $unchecked++ }
             }
         } catch { $problems += "Explorer: $($_.Exception.Message)" }
 
@@ -398,11 +434,12 @@ $scan.Add_Click({
         foreach ($dir in Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue) {
             foreach ($sub in 'Downloads', 'Desktop', 'AppData\Local\Temp') {
                 Get-ChildItem -LiteralPath (Join-Path $dir.FullName $sub) -Recurse -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Length -ge 1MB -and $_.Length -le 60MB } | ForEach-Object {
+                    Where-Object { $_.Length -ge 100KB -and $_.Length -le 60MB } | ForEach-Object {
                         try {
-                            if (Test-Nitro $_.FullName) {
-                                $nitro[$_.FullName] = $true
-                                $paths[$_.FullName] = 'Nitro'
+                            $found = Get-FileClient $_.FullName
+                            if ($found) {
+                                $nitro[$_.FullName] = $found
+                                $paths[$_.FullName] = $found
                                 if ($_.Name.Length) { $leafs[$_.Name.Substring(0, [Math]::Min(29, $_.Name.Length))] = $true }
                             }
                         } catch { $unchecked++ }
@@ -410,12 +447,26 @@ $scan.Add_Click({
             }
         }
 
+        # a DLL can be injected without its launcher, so check what Minecraft has loaded right now
+        foreach ($game in Get-Process 'Minecraft.Windows' -ErrorAction SilentlyContinue) {
+            try {
+                foreach ($module in $game.Modules) {
+                    $file = $module.FileName
+                    if (-not $file -or $file.StartsWith("$env:SystemRoot\", [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    try {
+                        $found = Get-FileClient $file
+                        if ($found) { $paths[$file] = "$found (loaded in Minecraft)" }
+                    } catch { $unchecked++ }
+                }
+            } catch { $problems += "Minecraft modules: $($_.Exception.Message)" }
+        }
+
         # client data folders stay on disk after a reboot, unlike Explorer memory
         foreach ($dir in Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue) {
-            foreach ($client in 'Bubbly', 'Citron') {
-                Get-ChildItem -LiteralPath (Join-Path $dir.FullName "AppData\Local\$client") -Recurse -File -ErrorAction SilentlyContinue |
+            foreach ($folder in 'Local\Bubbly', 'Local\Citron', 'Local\CitronLite', 'Local\CitronV2', 'Roaming\CitronV2', 'Local\Citron v2', 'Roaming\Citron v2') {
+                Get-ChildItem -LiteralPath (Join-Path $dir.FullName "AppData\$folder") -Recurse -File -ErrorAction SilentlyContinue |
                     Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
-                    ForEach-Object { $paths[$_.FullName] = $client }
+                    ForEach-Object { $paths[$_.FullName] = @(Get-ClientNames $folder) -join ', ' }
             }
         }
 
@@ -428,19 +479,53 @@ $scan.Add_Click({
 
         try {
             $script:data.BAM = @(foreach ($e in Get-BamEntries | Sort-Object LastRun -Descending) {
-                $isNitro = $nitro.ContainsKey($e.Path)
-                if (-not $isNitro) { try { $isNitro = Test-Nitro $e.Path } catch { $unchecked++ } }
-                if ($isNitro) {
+                $content = $nitro[$e.Path]
+                if (-not $content) { try { $content = Get-FileClient $e.Path } catch { $unchecked++ } }
+                if ($content) {
                     $leaf = Split-Path $e.Path -Leaf
                     $leafs[$leaf.Substring(0, [Math]::Min(29, $leaf.Length))] = $true
                 }
-                $linked = $isNitro -or $e.Path -match $pattern -or $paths.ContainsKey($e.Path)
+                # ran from a user folder and is no longer there: a lead, not a client match
+                $deleted = $e.Path -match '^[a-z]:\\Users\\.+\.exe$' -and -not (Test-Path -LiteralPath $e.Path)
+                if ($deleted -and $e.LastRun -ge $boot) {
+                    $leaf = Split-Path $e.Path -Leaf
+                    $leafs[$leaf.Substring(0, [Math]::Min(29, $leaf.Length))] = $true
+                }
+                $linked = $content -or ($deleted -and $e.LastRun -ge $boot) -or $e.Path -match $pattern -or $paths.ContainsKey($e.Path)
                 $isBoot = $e.LastRun -ge $boot
                 $mark = 'no'; if ($isBoot) { $mark = 'YES' }
-                $client = @(@($paths[$e.Path] -split ', ') + @(Get-ClientNames $e.Path) + @(if ($isNitro) { 'Nitro' }) | Where-Object { $_ } | Sort-Object -Unique) -join ', '
+                $client = @(@($paths[$e.Path] -split ', ') + @(Get-ClientNames $e.Path) + @($content) + @(if ($deleted) { 'deleted/moved' }) | Where-Object { $_ } | Sort-Object -Unique) -join ', '
                 [pscustomobject]@{ Linked = $linked; Boot = $isBoot; Cells = @((Split-Path $e.Path -Leaf), $client, $e.LastRun.ToString('yyyy-MM-dd HH:mm:ss'), $mark, (Test-OnDisk $e.Path), $e.Path) }
             })
         } catch { $problems += "BAM: $($_.Exception.Message)" }
+
+        try {
+            # DPS can keep "!!name!build time!" after the file is deleted (until a reboot or service restart)
+            $dps = Get-CimInstance Win32_Service -Filter "Name='DPS'"
+            if ($dps.State -ne 'Running') { throw 'service is not running (check why)' }
+            $builds = @{
+                '2017/03/21:05:08:20' = 'Nitro'
+                '2026/09/25:17:34:37' = 'Bubbly'
+                '2026/10/23:00:36:41' = 'Bubbly Clicker'
+                '2026/12/14:14:57:15' = 'Citron Clicker'
+                '2026/12/14:15:40:04' = 'Citron Spoofer'
+                '2026/12/24:20:03:36' = 'Citron'
+                '2026/12/27:00:17:50' = 'Paid Citron'
+                '2026/12/24:14:06:14' = 'Torio'
+                '2050/11/10:11:43:35' = 'Horion'
+                '2026/12/10:23:48:36' = 'Nyx Launcher'
+            }
+            $times = $builds.Keys -join '|'
+            $found = @([JarScan]::Process([int]$dps.ProcessId, $times))
+            $script:data.BAM = @(foreach ($s in $found) {
+                if ($s -match "!([^!]+)!($times)") {
+                    $name = $Matches[1]
+                    $which = $builds[$Matches[2]]
+                    $leafs[$name.Substring(0, [Math]::Min(29, $name.Length))] = $true
+                    [pscustomobject]@{ Linked = $true; Boot = $false; Cells = @($name, "$which (DPS record)", 'no time in DPS', '?', 'unknown', 'from DPS memory') }
+                }
+            }) + @($script:data.BAM)
+        } catch { $problems += "DPS: $($_.Exception.Message)" }
 
         try {
             $pfs = @(Get-ChildItem "$env:SystemRoot\Prefetch\*.pf")
@@ -453,7 +538,13 @@ $scan.Add_Click({
                     if (-not $info.Runs) { continue }
                     $link = ''
                     if ($info.Name -match $pattern -or $leafs.ContainsKey($info.Name)) { $link = 'program' }
-                    elseif ([JarScan]::Buffer($raw, $pattern) | Where-Object { $_ -notlike "*$ownName*" }) { $link = 'mentions term' }
+                    else {
+                        # a renamed client still opens its own AppData folder, and Prefetch records that
+                        $refs = @([JarScan]::Buffer($raw, $pattern) | Where-Object { $_ -notlike "*$ownName*" })
+                        $used = @($refs | ForEach-Object { if ($_ -match '\\APPDATA\\(LOCAL|ROAMING)\\(BUBBLY|CITRON(LITE|V2| V2)?)\\') { @(Get-ClientNames $Matches[2]) } } | Sort-Object -Unique)
+                        if ($used) { $link = "used $($used -join ', ') folder" }
+                        elseif ($refs) { $link = 'mentions term' }
+                    }
                     $last = $info.Runs[0]
                     $mark = 'no'; if ($last -ge $boot) { $mark = 'YES' }
                     [pscustomobject]@{ Linked = [bool]$link; Boot = $last -ge $boot; Last = $last; Runs = @($info.Runs); Cells = @($info.Name, $last.ToString('yyyy-MM-dd HH:mm:ss'), (Get-Ago $last), $mark, $info.Count, $link, $pf.Name) }
@@ -464,9 +555,9 @@ $scan.Add_Click({
         } catch { $problems += "Prefetch: $($_.Exception.Message)" }
 
         $status.Text = "    Scan done. Boot time $($boot.ToString('yyyy-MM-dd HH:mm:ss')). Highlighted = linked and run since boot."
-        if ($unchecked) { $problems += "$unchecked file(s) not checked for Nitro" }
-        $status.Text += "  Explorer matches: Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro)."
-        if ($problems) { $status.Text = "    INCOMPLETE: $($problems -join '; ')  |  Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro)" }
+        if ($unchecked) { $problems += "$unchecked file(s) not checked by content" }
+        $status.Text += "  Explorer matches: Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro), Torio $($seen.Torio), Horion $($seen.Horion), Nyx $($seen.Nyx)."
+        if ($problems) { $status.Text = "    INCOMPLETE: $($problems -join '; ')  |  Bubbly $($seen.Bubbly), Citron $($seen.Citron), Nitro $($seen.Nitro), Torio $($seen.Torio), Horion $($seen.Horion), Nyx $($seen.Nyx)" }
     } catch {
         $status.Text = "    SCAN FAILED: $($_.Exception.Message)"
     } finally {
