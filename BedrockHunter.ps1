@@ -637,7 +637,7 @@ try {
         [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($fonts[$name]))
         [void]$cp.EmbeddedResources.Add($file)
     }
-    $types = Add-Type -TypeDefinition $source -CompilerParameters $cp -PassThru -WarningAction SilentlyContinue
+    $types = Add-Type -TypeDefinition $source -CompilerParameters $cp -PassThru -WarningAction SilentlyContinue 3>$null
     Write-Host ('Ready in {0:N1}s. The status bar shows how long the scan took.' -f $watch.Elapsed.TotalSeconds)
     $window = $types | Where-Object Name -eq 'Window'
     [void]$window.GetMethod('Main', [Reflection.BindingFlags]'NonPublic, Static').Invoke($null, @(, [string[]]@()))
