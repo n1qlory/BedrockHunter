@@ -18,6 +18,7 @@ Then press **SCAN**.
 |---|---|
 | Bubbly | Launcher (EXE) |
 | Bubbly Clicker | EXE |
+| Nitr0 | EXE |
 | Citron Lite | EXE |
 | Paid Citron | EXE |
 | Citron Clicker | EXE |
@@ -25,7 +26,6 @@ Then press **SCAN**.
 | Horion | Injector (EXE) |
 | Nyx | Launcher (EXE) and DLL |
 | Torio | EXE |
-| Nitr0 | EXE |
 
 Detection was built from specific builds. New or repacked versions may not be caught.
 
