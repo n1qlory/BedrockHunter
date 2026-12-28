@@ -1,3 +1,4 @@
+# BedrockHunter as a PowerShell script: the same C# code as the .exe, compiled when it starts
 $ErrorActionPreference = 'Stop'
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host 'Run this in PowerShell as administrator.' -ForegroundColor Red; return
@@ -67,9 +68,12 @@ static class Scanner
         using (var s = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             if (s.ReadByte() != 'M' || s.ReadByte() != 'Z') return Cache[key] = "";
         byte[] b = File.ReadAllBytes(path);
+        string text = Encoding.GetEncoding(28591).GetString(b);
+        // Nitro: date, size and name change per download; the GIF ID matched in two builds (Dec 2026)
+        if (f.Length >= 1024 * 1024 && text.IndexOf("c210031420524c5200bb643ff409652a519f6e67", StringComparison.OrdinalIgnoreCase) >= 0)
+            return Cache[key] = text.IndexOf("CLIENT libcurl 7.80.0", StringComparison.Ordinal) >= 0 ? "Nitro (GIF ID + curl UA)" : "Nitro (GIF ID)";
         int at = BitConverter.ToInt32(b, 60) + 8;
         if (at > 0 && at < b.Length - 4 && Builds.TryGetValue(BitConverter.ToUInt32(b, at), out hit)) return Cache[key] = hit;
-        string text = Encoding.GetEncoding(28591).GetString(b);
         var mark = Marks.FirstOrDefault(m => text.IndexOf(m[0], StringComparison.Ordinal) >= 0);
         hit = mark != null ? mark[1] : f.Name.Equals("Horion.dll", StringComparison.OrdinalIgnoreCase) ? "Horion"
             : text.Substring(0, Math.Min(4096, text.Length)).Contains(".nyx\0\0\0\0") ? "Nyx DLL" : "";
@@ -199,7 +203,8 @@ static class Scanner
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         Action<string, Action> stage = (label, work) => { progress(label); try { work(); } catch (Exception e) { problems.Add(label + ": " + e.Message); } };
-        Action<string> check = file => { try { var c = Identify(file); if (c != "") { paths[file] = c; names.Add(Short(Path.GetFileName(file))); } } catch { } };
+        var nitroNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Action<string> check = file => { try { var c = Identify(file); if (c != "") { paths[file] = c; names.Add(Short(Path.GetFileName(file))); if (c.StartsWith("Nitro")) nitroNames.Add(Path.GetFileName(file)); } } catch { } };
 
         stage("Explorer memory", () => {
             var filter = new Regex(Terms + @"|\.dll", Opt);
@@ -260,6 +265,7 @@ static class Scanner
                         bool gone = Regex.IsMatch(path, @"^[a-z]:\\Users\\.+\.exe$", Opt) && !File.Exists(path), recent = time >= boot;
                         string client = content != "" ? content : paths.ContainsKey(path) ? Title(paths[path]) : Title(Name.Match(path).Value);
                         if (content != "" || (gone && recent)) names.Add(Short(Path.GetFileName(path)));
+                        if (content.StartsWith("Nitro")) nitroNames.Add(Path.GetFileName(path));
                         rows.Add(new Row { Tab = "BAM", Name = Path.GetFileName(path), Client = gone ? (client + " (deleted/moved)").Trim() : client,
                             Time = Fmt(time), Path = path, Boot = recent, Linked = client != "" || (gone && recent) });
                     }
@@ -268,8 +274,12 @@ static class Scanner
             var stamps = Builds.Where(x => x.Key != 1797821700).ToDictionary(
                 x => new DateTime(1970, 1, 1).AddSeconds(x.Key).ToString("yyyy'/'MM'/'dd':'HH':'mm':'ss"), x => x.Value);
             var times = string.Join("|", stamps.Keys.ToArray());
-            foreach (var s in Memory(ServicePid("DPS"), new Regex(times, Opt)))
+            // Nitro has no stable date: look DPS up by the names of files that matched its GIF ID
+            var byName = nitroNames.Count == 0 ? null : "!!(" + string.Join("|", nitroNames.Select(x => Regex.Escape(x)).ToArray()) + ")!";
+            foreach (var s in Memory(ServicePid("DPS"), new Regex(byName == null ? times : times + "|" + byName, Opt)))
             {
+                var n = byName == null ? Match.Empty : Regex.Match(s, byName, Opt);
+                if (n.Success) rows.Add(new Row { Tab = "BAM", Name = n.Groups[1].Value, Client = "Nitro (DPS record for matched name)", Time = "unknown", Path = "from DPS memory", Linked = true });
                 var m = Regex.Match(s, "!([^!]+)!(" + times + ")");
                 if (m.Success) { names.Add(Short(m.Groups[1].Value)); rows.Add(new Row { Tab = "BAM", Name = m.Groups[1].Value, Client = stamps[m.Groups[2].Value] + " (DPS record)", Time = "unknown", Path = "from DPS memory", Linked = true }); }
             }
