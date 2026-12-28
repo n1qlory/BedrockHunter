@@ -25,6 +25,7 @@ Then press **SCAN**.
 | Horion | Injector (EXE) |
 | Nyx | Launcher (EXE) and DLL |
 | Torio | EXE |
+| Nitr0 | EXE |
 
 Detection was built from specific builds. New or repacked versions may not be caught.
 
