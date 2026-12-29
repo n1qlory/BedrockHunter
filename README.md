@@ -1,6 +1,6 @@
 # BedrockHunter
 
-# U NEED THE PASSWORD TO USE THE SCANNER ITSELF WHICH IS PRIVATE.
+# This scanner is password locked.
 
 ## Run
 
