@@ -1053,69 +1053,6 @@ class Details : Control
     }
 }
 
-
-// Access gate. The password is never stored in the clear: these arrays are the salt and a salted SHA-256 of it,
-// each byte scrambled with a key and its position, undone only at the moment of checking.
-static class Gate
-{
-    static readonly byte[] K = {0x3A, 0x91, 0xD7, 0x6C, 0x1E, 0xB8, 0x45, 0xF2};
-    static byte[] U(byte[] e) { var r = new byte[e.Length]; for (int i = 0; i < e.Length; i++) r[i] = (byte)(e[i] ^ K[i & 7] ^ ((i * 7) & 0xFF)); return r; }
-    static readonly byte[] S = U(new byte[] {0x61, 0x47, 0x30, 0xDD, 0x7E, 0xA4, 0xED, 0xC5, 0x1D, 0xE3, 0xBB, 0xBF, 0x36, 0xEB, 0x94, 0xC5});
-    static readonly byte[] W = U(new byte[] {0x95, 0xBB, 0x7F, 0x90, 0xFF, 0x45, 0x1C, 0x1F, 0xAC, 0x6B, 0x11, 0x6A, 0x5C, 0x65, 0x20, 0x22, 0xCF, 0x72, 0x6A, 0xC8, 0x5C, 0x09, 0x30, 0xEB, 0x3A, 0xD4, 0x92, 0x20, 0x3D, 0x66, 0x5F, 0xBE});
-
-    static bool Check(string pw)
-    {
-        if (string.IsNullOrEmpty(pw)) return false;
-        using (var h = System.Security.Cryptography.SHA256.Create())
-        {
-            var p = Encoding.UTF8.GetBytes(pw); var buf = new byte[S.Length + p.Length];
-            Buffer.BlockCopy(S, 0, buf, 0, S.Length); Buffer.BlockCopy(p, 0, buf, S.Length, p.Length);
-            var got = h.ComputeHash(buf); int diff = got.Length ^ W.Length;
-            for (int i = 0; i < got.Length && i < W.Length; i++) diff |= got[i] ^ W[i];   // compared in full, no early exit
-            return diff == 0;
-        }
-    }
-
-    public static bool Ask()
-    {
-        using (var d = new Form { Text = "BedrockHunter", StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = true, ClientSize = new Size(380, 232), BackColor = Theme.Bg, ForeColor = Theme.Text, Font = Theme.F(9.5f), KeyPreview = true })
-        {
-            var logo = new Bitmap(40, 40);
-            using (var g = Graphics.FromImage(logo)) using (var pen = new Pen(Color.White, 3.5f))
-            { g.SmoothingMode = SmoothingMode.AntiAlias; Theme.Shape(g, new Rectangle(0, 0, 40, 40), 9, Theme.Accent, Color.Empty); g.DrawEllipse(pen, 9, 8, 16, 16); g.DrawLine(pen, 23, 23, 31, 31); }
-            d.Icon = Icon.FromHandle(logo.GetHicon());
-            bool ok = false; int tries = 0;
-            var box = new TextBox { PasswordChar = '*', BorderStyle = BorderStyle.None, BackColor = Theme.Raised, ForeColor = Theme.Text, Font = Theme.F(11), Bounds = new Rectangle(40, 12, 264, 22) };
-            var field = new Panel { Bounds = new Rectangle(32, 104, 316, 44), BackColor = Theme.Bg };
-            field.Paint += (s, e) => {
-                Theme.Shape(e.Graphics, field.ClientRectangle, 8, Theme.Raised, box.Focused ? Theme.Accent : Theme.Line);
-                var gg = e.Graphics; gg.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var pen = new Pen(Theme.Muted, 1.8f)) gg.DrawArc(pen, 13, 12, 10, 12, 180, 180);   // shackle
-                Theme.Shape(gg, new RectangleF(10, 18, 16, 13), 3, Theme.Muted, Color.Empty);              // body
-            };
-            box.GotFocus += (s, e) => field.Invalidate(); box.LostFocus += (s, e) => field.Invalidate();
-            field.Controls.Add(box);
-            var msg = new Label { Bounds = new Rectangle(32, 164, 196, 20), ForeColor = Theme.Muted, BackColor = Theme.Bg, Font = Theme.F(8.5f), Text = "" };
-            var enter = new Flat("Enter", 92, 40) { Fill = Theme.Accent, Ink = Color.White, Font = Theme.F(10, true), Location = new Point(246, 156) };
-            var head = new Label { Bounds = new Rectangle(90, 34, 260, 30), Text = "BedrockHunter", ForeColor = Theme.Text, Font = Theme.F(15, true) };
-            var sub = new Label { Bounds = new Rectangle(90, 66, 260, 20), Text = "Enter the access password", ForeColor = Theme.Muted, Font = Theme.F(9) };
-            var pic = new PictureBox { Image = new Bitmap(logo, 40, 40), Bounds = new Rectangle(34, 34, 40, 40), SizeMode = PictureBoxSizeMode.Zoom };
-            Action tryIt = () => {
-                if (Check(box.Text)) { ok = true; d.Close(); return; }
-                tries++; box.SelectAll(); box.Focus();
-                msg.ForeColor = Theme.Hit; msg.Text = tries >= 5 ? "Too many attempts." : "Wrong password.";
-                if (tries >= 5) { enter.Enabled = false; box.Enabled = false; var t = new Timer { Interval = 900 }; t.Tick += (s, e) => { t.Stop(); d.Close(); }; t.Start(); }
-            };
-            enter.Click += (s, e) => tryIt();
-            d.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { tryIt(); e.SuppressKeyPress = true; } else if (e.KeyCode == Keys.Escape) d.Close(); };
-            d.Controls.AddRange(new Control[] { pic, head, sub, field, msg, enter });
-            d.Shown += (s, e) => { Theme.Darken(d.Handle); box.Focus(); };
-            d.ShowDialog();
-            return ok;
-        }
-    }
-}
-
 class Window : Form
 {
     [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
@@ -1389,7 +1326,6 @@ class Window : Form
         }
         Application.EnableVisualStyles();
         Theme.LoadFonts();
-        if (!Gate.Ask()) return 0;
         try { Process.EnterDebugMode(); } catch { }
         Application.Run(new Window());
         return 0;
