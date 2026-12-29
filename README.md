@@ -1,7 +1,5 @@
 # BedrockHunter
 
-# This scanner is password locked.
-
 ## Run
 
 Open PowerShell or CMD **as administrator** and run:
