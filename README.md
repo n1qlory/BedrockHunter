@@ -2,6 +2,8 @@
 
 A screenshare tool that looks for traces of Minecraft Bedrock cheat clients on Windows.
 
+# U NEED THE PASSWORD TO USE THE SCANNER ITSELF WHICH IS PRIVATE.
+
 ## Run
 
 Open PowerShell or CMD **as administrator** and run:
